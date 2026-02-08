@@ -316,24 +316,116 @@ class Decoder(nn.Module):
         return self.norm(x)
     
 class ProjectionsLayer(nn.Module):
-    def __init__(self, d_model: int) -> None:
+    def __init__(self, d_model: int, n_output: int, dropout: float) -> None:
         super().__init__()
         self.proj1 = nn.Linear(d_model, d_model)
-        self.proj2 = nn.Linear(d_model, 1)
-        self.dropout = nn.Dropout(0.1)
+        self.proj2 = nn.Linear(d_model, n_output)
+        self.dropout = nn.Dropout(dropout)
         self.relu = nn.ReLU()
     
-    def forward(self,x):
-        #(batch,seq_len, d_model) --> (batch, seq_len, 1)
-        return self.proj2(self.dropout(self.relu(self.proj1(x))))
+    def forward(self, x):
+        # x: (batch, seq_len, d_model)
+        
+        # Aggregiere über die Sequenz-Dimension (mean pooling)
+        # (batch, seq_len, d_model) -> (batch, d_model)
+        x_pooled = x.mean(dim=1)
+        
+        # Projiziere zu n_output Koeffizienten
+        # (batch, d_model) -> (batch, d_model) -> (batch, n_output)
+        return self.proj2(self.dropout(self.relu(self.proj1(x_pooled))))
+
+
+
+def compute_bspline_basis(n_output, n_coeffs, degree=3):
+    """
+    Compute B-Spline basis function matrix.
+    
+    Args:
+        n_output: Number of output points (e.g., 1000)
+        n_coeffs: Number of B-Spline coefficients (e.g., 100)
+        degree: Degree of B-Spline (3 = cubic)
+    
+    Returns:
+        basis_matrix: (n_output, n_coeffs) - B_ij = B_j(x_i)
+    """
+    import numpy as np
+    from scipy.interpolate import BSpline
+    
+    # Create uniform knot vector
+    # For n_coeffs control points and degree p, we need n_coeffs + p + 1 knots
+    n_knots = n_coeffs + degree + 1
+    knots = np.linspace(0, n_output - 1, n_knots)
+    
+    # Evaluation points (where we want to compute the spline)
+    x_eval = np.linspace(0, n_output - 1, n_output)
+    
+    # Compute basis matrix
+    basis_matrix = np.zeros((n_output, n_coeffs))
+    
+    for i in range(n_coeffs):
+        # Create a basis function with coefficient 1 at position i, 0 elsewhere
+        coeffs = np.zeros(n_coeffs)
+        coeffs[i] = 1.0
+        
+        # Create B-Spline with this single basis function
+        bspline = BSpline(knots, coeffs, degree, extrapolate=False)
+        
+        # Evaluate at all x positions
+        basis_matrix[:, i] = bspline(x_eval)
+    
+    # Handle any NaN values at boundaries (extrapolation)
+    basis_matrix = np.nan_to_num(basis_matrix, nan=0.0)
+    
+    return torch.tensor(basis_matrix, dtype=torch.float32)
+
+
+class BSplineInterpolation(nn.Module):
+    """
+    B-Spline interpolation using learned coefficients.
+    
+    Given k coefficients, computes a smooth B-Spline curve evaluated at n points.
+    Uses pre-computed basis functions for efficiency.
+    
+    Key advantage: Learns fewer parameters (k << n) while producing smooth output.
+    """
+    def __init__(self, n_coeffs, n_output, degree=3):
+        """
+        Args:
+            n_coeffs: Number of B-Spline coefficients to learn (e.g., 100)
+            n_output: Number of output points (e.g., 1000)
+            degree: Degree of B-Spline (3 = cubic)
+        """
+        super().__init__()
+        self.n_coeffs = n_coeffs
+        self.n_output = n_output
+        self.degree = degree
+        
+        # Pre-compute basis function matrix (fixed, not learned)
+        basis = compute_bspline_basis(n_output, n_coeffs, degree)
+        self.register_buffer('basis_matrix', basis)  # (n_output, n_coeffs)
+    
+    def forward(self, coeffs):
+        """
+        Args:
+            coeffs: (batch, n_coeffs) - learned B-Spline coefficients
+        
+        Returns:
+            output: (batch, n_output) - interpolated values
+        """
+        # Matrix multiplication: (batch, n_coeffs) @ (n_coeffs, n_output)^T
+        # = (batch, n_output)
+        return coeffs @ self.basis_matrix.T
+
+
 
 class Transformer_Encoder_Interpolation_CE(nn.Module):
-    def __init__(self, encoder: Encoder, src_emb, src_pos: PositionalEncoding, projection_layer: ProjectionsLayer) -> None:
+    def __init__(self, encoder: Encoder, src_emb, src_pos: PositionalEncoding, projection_layer: ProjectionsLayer, spline_layer: BSplineInterpolation) -> None:
         super().__init__()
         self.encoder = encoder
         self.src_emb = src_emb
         self.src_pos = src_pos
         self.projections_layer = projection_layer
+        self.spline_layer = spline_layer
 
 
     def encode(self, src, src_mask):
@@ -343,10 +435,14 @@ class Transformer_Encoder_Interpolation_CE(nn.Module):
 
     def project(self,x):
         return self.projections_layer(x)
+    
+    def interpolate(self, coeffs):
+        """Apply B-Spline interpolation to learned coefficients."""
+        return self.spline_layer(coeffs)
         
 
-#model for interpolation with encoder and index input values; projection Layer projects output to index probability distribution
-def build_encoder_interpolation_uknToken_projection(vocab_size_src:int,src_seq_len: int, d_model: int = 512, N: int = 6, h: int = 8, dropout: float = 0.1, d_ff: int = 2024)-> Transformer_Encoder_Interpolation_CE:
+#model for interpolation with encoder and index input values; projection Layer projects to B-Spline coefficients
+def build_encoder_interpolation_uknToken_projection(vocab_size_src:int, src_seq_len: int, d_model: int = 512, N: int = 6, h: int = 8, dropout: float = 0.1, d_ff: int = 2024, n_spline_coeffs: int = 100)-> Transformer_Encoder_Interpolation_CE:
     src_embed = InputEmbedding(d_model, vocab_size_src)
     # src_embed = InputEmbedding_seperate(d_model, vocab_size, n_freqs=16)
     # src_embed = InputEmbedding_seperate2(d_model, vocab_size, n_freqs=16)
@@ -364,9 +460,13 @@ def build_encoder_interpolation_uknToken_projection(vocab_size_src:int,src_seq_l
     
     encoder = Encoder(nn.ModuleList(encoder_blocks))
 
-    projection_layer = ProjectionsLayer(d_model)
+    # Project to B-Spline coefficients (not individual points!)
+    projection_layer = ProjectionsLayer(d_model, n_spline_coeffs, dropout)
+    
+    # B-Spline interpolation layer
+    spline_layer = BSplineInterpolation(n_spline_coeffs, src_seq_len, degree=3)
 
-    transformer = Transformer_Encoder_Interpolation_CE(encoder, src_embed, src_pos, projection_layer)
+    transformer = Transformer_Encoder_Interpolation_CE(encoder, src_embed, src_pos, projection_layer, spline_layer)
 
     for p in transformer.parameters():
         if p.dim() > 1:

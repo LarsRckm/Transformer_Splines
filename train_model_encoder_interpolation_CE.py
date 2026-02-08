@@ -32,7 +32,13 @@ def get_ds_timeSeries(config):
     return train_dataloader, val_dataloader, x_values.shape[0], len(v2i_dict)
 
 def get_model_timeSeries(config, seq_len, vocab_size_src):
-    model = build_encoder_interpolation_uknToken_projection(vocab_size_src,seq_len, config["d_model"], dropout=config["dropout"])
+    model = build_encoder_interpolation_uknToken_projection(
+        vocab_size_src, 
+        seq_len, 
+        config["d_model"], 
+        dropout=config["dropout"],
+        n_spline_coeffs=config["n_spline_coeffs"]
+    )
     return model
 
 def run_validation_TimeSeries(model,validation_dl, device, num_examples, config, epoch_nr):
@@ -61,15 +67,15 @@ def run_validation_TimeSeries(model,validation_dl, device, num_examples, config,
             else:
                 encoder_output = model.encode(modelInputToken, None)
             
-            # Projection zu Spline-Gewichten
-            proj_output = model.project(encoder_output)  # (Batch, seq_len, d_model) --> (Batch, seq_len, 1)
-            spline_weights = proj_output.squeeze(-1)     # (Batch, seq_len)
+            # Projection zu B-Spline Koeffizienten (aggregiert über Sequenz)
+            proj_output = model.project(encoder_output)  # (Batch, seq_len, d_model) --> (Batch, n_spline_coeffs)
+            spline_coeffs = proj_output  # (Batch, n_spline_coeffs)
             
-            # Verwende Gewichte direkt (konsistent mit Training)
-            reconstructed_scaled = spline_weights[0]
+            # Wende B-Spline-Interpolation an (konsistent mit Training)
+            reconstructed_scaled = model.interpolate(spline_coeffs)  # (Batch, seq_len)
             
             # Denormalisieren
-            model_out = reconstructed_scaled * div_term[0] + min_value[0]  # denormalisiert
+            model_out = reconstructed_scaled[0] * div_term[0] + min_value[0]  # denormalisiert
 
             df.loc[:,f"noise_{count}"] = modelInputDenormalized[0,:].cpu().numpy()                   #index form
             df.loc[:,f"groundTruth_{count}"] = groundTruth_denormalized[0,:].cpu().numpy()  #float form (denormalized)
@@ -91,17 +97,17 @@ def run_validation_TimeSeries(model,validation_dl, device, num_examples, config,
         encoder_input = torch.tensor(df["noisy_TimeSeries"]).unsqueeze(0).to(device) 
         encoder_output = model.encode(encoder_input, None)
         proj_output = model.project(encoder_output)
-        spline_weights = proj_output.squeeze(-1)     # (Batch, seq_len,1) --> (Batch, seq_len)
-        reconstructed_scaled = spline_weights[0]
-        model_out = reconstructed_scaled * div_term + min_val  # denormalisiert
+        spline_coeffs = proj_output  # (Batch, n_spline_coeffs)
+        reconstructed_scaled = model.interpolate(spline_coeffs)  # Apply B-Spline
+        model_out = reconstructed_scaled[0] * div_term + min_val  # denormalisiert
         result_df["model_out"] = model_out.cpu().numpy()
 
         encoder_input = torch.tensor(df["noisy_TimeSeries_removed"]).unsqueeze(0).to(device) 
         encoder_output = model.encode(encoder_input, None)
         proj_output = model.project(encoder_output)
-        spline_weights = proj_output.squeeze(-1)     # (Batch, seq_len,1) --> (Batch, seq_len)
-        reconstructed_scaled = spline_weights[0]
-        model_out = reconstructed_scaled * div_term + min_val  # denormalisiert
+        spline_coeffs = proj_output  # (Batch, n_spline_coeffs)
+        reconstructed_scaled = model.interpolate(spline_coeffs)  # Apply B-Spline
+        model_out = reconstructed_scaled[0] * div_term + min_val  # denormalisiert
         result_df["model_out_interpolation"] = model_out.cpu().numpy()
 
         result_df.to_csv(f"results_val/val_data_epoch_{epoch_nr}.csv", index=False)
@@ -191,20 +197,22 @@ def train_model_TimeSeries_paper(config):
                 #train model without interpolation purpose
                 encoder_output = model.encode(modelInputToken, None)          #(Batch, seq_len) --> (Batch, seq_len, d_model)
 
-            proj_output = model.project(encoder_output)                     #(Batch, seq_len, d_model) --> (Batch, seq_len, 1)
+            proj_output = model.project(encoder_output)  # (Batch, seq_len, d_model) --> (Batch, n_spline_coeffs)
 
-            # Spline-Gewichte extrahieren (skaliert zwischen 0 und 1)
-            spline_weights = proj_output.squeeze(-1)  # (Batch, seq_len)
+            # proj_output enthält jetzt die gelernten B-Spline Koeffizienten
+            # Genau n_spline_coeffs Koeffizienten für die GESAMTE Zeitreihe
+            spline_coeffs = proj_output  # (Batch, n_spline_coeffs)
             
-            # WICHTIG: Verwende die Gewichte direkt ohne scipy (damit Gradient durchfließt!)
-            # Die Spline-Interpolation erfolgt später bei der Auswertung, nicht beim Training
-            reconstructed_scaled = spline_weights  # (Batch, seq_len)
+            # Wende B-Spline-Interpolation an
+            # Dies erzeugt eine glatte, kontinuierliche Rekonstruktion aus wenigen Koeffizienten
+            reconstructed_scaled = model.interpolate(spline_coeffs)  # (Batch, seq_len)
             
-            # Denormalisierung: y_original = y_scaled * div_term + min_value
+            # MSE Loss auf NORMALISIERTEN Werten (numerisch stabiler!)
+            # Werte liegen in [0,1] → verhindert Gradient Explosion und NaN
+            loss = F.mse_loss(reconstructed_scaled, groundtruth_normalized)
+            
+            # Denormalisierung nur für Logging (nicht für Loss!)
             reconstructed_denorm = reconstructed_scaled * div_term.unsqueeze(-1) + min_value.unsqueeze(-1)  # (Batch, seq_len)
-            
-            # MSE Loss zur denormalisierten Ground Truth
-            loss = F.mse_loss(reconstructed_denorm, groundTruth_denormalized)
             
             # Kopien für Logging erstellen
             groundtruth_normalized_copy = groundtruth_normalized[0,:]         # groundTruth: normalized

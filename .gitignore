@@ -3,4 +3,7 @@ results_train/
 __pycache__/
 try.py
 try2.py
+plotTraining.py
+test_spline.py
+test_bspline.py
 DS_Store
