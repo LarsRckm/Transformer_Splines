@@ -29,10 +29,10 @@ def get_ds_timeSeries(config):
     train_dataloader = DataLoader(train_ds, batch_size=config['batch_size'])
     val_dataloader = DataLoader(val_ds, batch_size=1)
 
-    return train_dataloader, val_dataloader, x_values.shape[0], len(v2i_dict),(len(v2i_dict) - len(config["extra_tokens"]))
+    return train_dataloader, val_dataloader, x_values.shape[0], len(v2i_dict)
 
-def get_model_timeSeries(config, seq_len, vocab_size_src, vocab_size_tgt):
-    model = build_encoder_interpolation_uknToken_projection(vocab_size_src,vocab_size_tgt,seq_len, config["d_model"], dropout=config["dropout"])
+def get_model_timeSeries(config, seq_len, vocab_size_src):
+    model = build_encoder_interpolation_uknToken_projection(vocab_size_src,seq_len, config["d_model"], dropout=config["dropout"])
     return model
 
 def run_validation_TimeSeries(model,validation_dl, device, num_examples, config, epoch_nr):
@@ -42,91 +42,70 @@ def run_validation_TimeSeries(model,validation_dl, device, num_examples, config,
 
     with torch.no_grad():
         for batch in validation_dl:
-            encoder_input = batch['noisy_TimeSeries'].to(device)                        #(Batch,seq_len) --> index shape
-            encoder_input_removed = batch['interpolation_noisy_TimeSeries'].to(device)  #(Batch,seq_len) --> index shape
+            modelInputToken = batch['noisy_TimeSeries'].to(device)                        #(Batch,seq_len) --> index shape
+            modelInputInterpolationToken = batch['interpolation_noisy_TimeSeries'].to(device)  #(Batch,seq_len) --> index shape
             noise_std = batch["noise_std"]                                              #(Batch) --> float shape
             div_term = batch["div_term"].to(device)                                     #(Batch) --> float shape
-            min_value = batch["min_value"].to(device)
-            time = torch.linspace(0, 1, steps=1000).unsqueeze(0).to(device)                                  #(Batch) --> float shape
+            min_value = batch["min_value"].to(device)                                   #(Batch) --> float shape
+            groundTruth_denormalized = batch["groundTruth_denormalized"].to(device)     #(Batch,seq_len) --> float shape
+            mask = batch["mask"].to(device)                                             #(Batch) --> float shape
+            modelInputDenormalized = batch["denormalized_noisy_TimeSeries"].to(device)
 
-            assert encoder_input.size(0) == 1, "Batch size needs to be 1"
 
+            assert modelInputToken.size(0) == 1, "Batch size needs to be 1"
+
+
+            # Encoder forward pass
             if(config["remove_parts"]):              
-                model_out, _ = greedy_decode_timeSeries_paper(model, encoder_input_removed, time)
+                encoder_output = model.encode(modelInputInterpolationToken, None)
             else:
-                model_out, _ = greedy_decode_timeSeries_paper(model, encoder_input, time)
+                encoder_output = model.encode(modelInputToken, None)
+            
+            # Projection zu Spline-Gewichten
+            proj_output = model.project(encoder_output)  # (Batch, seq_len, d_model) --> (Batch, seq_len, 1)
+            spline_weights = proj_output.squeeze(-1)     # (Batch, seq_len)
+            
+            # Verwende Gewichte direkt (konsistent mit Training)
+            reconstructed_scaled = spline_weights[0]
+            
+            # Denormalisieren
+            model_out = reconstructed_scaled * div_term[0] + min_value[0]  # denormalisiert
 
-            decoder_input = batch['groundTruth'].to(device)
-            decoder_input = (div_term*decoder_input)+min_value
-
-            df.loc[:,f"noise_{count}"] = encoder_input[0,:].cpu().numpy()                   #index form
-            df.loc[:,f"noise_removed_{count}"] = encoder_input_removed[0,:].cpu().numpy()   #index form
-            df.loc[:,f"groundTruth_{count}"] = decoder_input[0,:].cpu().numpy()             #float form
-            df.loc[:,f"prediction_{count}"] = model_out[:].cpu().numpy()                    #index form
+            df.loc[:,f"noise_{count}"] = modelInputDenormalized[0,:].cpu().numpy()                   #index form
+            df.loc[:,f"groundTruth_{count}"] = groundTruth_denormalized[0,:].cpu().numpy()  #float form (denormalized)
+            df.loc[:,f"prediction_{count}"] = model_out[:].cpu().numpy()                    #float form (denormalized)
             df.loc[0,f"min_value_{count}"] = min_value[0].cpu().numpy()                     #float form
             df.loc[0,f"div_term_{count}"] = div_term[0].cpu().numpy()                       #float form
             df.loc[0,f"noise_std_{count}"] = noise_std[0].cpu().numpy()                     #float form
+            df.loc[:,f"mask_{count}"] = mask[0,:].cpu().numpy()                             #float form
             count +=1
             if count == num_examples:
                 df.to_csv(f"results_val/val_epoch_{epoch_nr}.csv", index=False)
                 break
-        
-        # gespeicherte Zeitreihen laden und auswerten lassen und heatmap abspeichern
-        # erst ohne Maske
+    
+        result_df = pd.DataFrame()
         df = pd.read_csv(f"results_val/heat_map_data.csv")
+        min_val = torch.tensor(df["min_value"]).to(device)
+        div_term = torch.tensor(df["div_term"]).to(device)
+        
         encoder_input = torch.tensor(df["noisy_TimeSeries"]).unsqueeze(0).to(device) 
-        _, proj_output = greedy_decode_timeSeries_paper(model, encoder_input, None)
-        prob_distribution = np.memmap(f"results_train/prob_distribution_epoch_{epoch_nr}.npy", dtype='float32', mode='w+', shape=proj_output[:,:].shape)
-        prob_distribution[:] = proj_output[:,:].detach().cpu().numpy()    #(seq_len, vocab_size)
-        prob_distribution.flush()
+        encoder_output = model.encode(encoder_input, None)
+        proj_output = model.project(encoder_output)
+        spline_weights = proj_output.squeeze(-1)     # (Batch, seq_len,1) --> (Batch, seq_len)
+        reconstructed_scaled = spline_weights[0]
+        model_out = reconstructed_scaled * div_term + min_val  # denormalisiert
+        result_df["model_out"] = model_out.cpu().numpy()
 
-        # dann mit Maske 
-        encoder_input_removed = torch.tensor(df["noisy_TimeSeries_removed"]).unsqueeze(0).to(device) 
-        _, proj_output = greedy_decode_timeSeries_paper(model, encoder_input_removed, None)
-        prob_distribution = np.memmap(f"results_train/prob_distribution_epoch_masking_{epoch_nr}.npy", dtype='float32', mode='w+', shape=proj_output[:,:].shape)
-        prob_distribution[:] = proj_output[:,:].detach().cpu().numpy()    #(seq_len, vocab_size)
-        prob_distribution.flush()
+        encoder_input = torch.tensor(df["noisy_TimeSeries_removed"]).unsqueeze(0).to(device) 
+        encoder_output = model.encode(encoder_input, None)
+        proj_output = model.project(encoder_output)
+        spline_weights = proj_output.squeeze(-1)     # (Batch, seq_len,1) --> (Batch, seq_len)
+        reconstructed_scaled = spline_weights[0]
+        model_out = reconstructed_scaled * div_term + min_val  # denormalisiert
+        result_df["model_out_interpolation"] = model_out.cpu().numpy()
 
+        result_df.to_csv(f"results_val/val_data_epoch_{epoch_nr}.csv", index=False)
 
-def greedy_decode_timeSeries_paper(model, source: torch.Tensor, time: torch.Tensor):
-    
-    encoder_output = model.encode(source, None, time)
-    
-    proj_out = model.project(encoder_output[0,:])           #(seq_len, d_model) -> (seq_len, vocab_size)
-
-    _, indices = torch.max(proj_out, dim=1)                 #(batch, seq_len, vocab_size) -> (seq_len)
-    
-    return indices, proj_out
-
-
-def grad_norm(loss, model: nn.Module):
-    grads = torch.autograd.grad(
-        loss,
-        model.parameters(),
-        retain_graph=True,
-        create_graph=False,
-        allow_unused=True
-    )
-    total = 0.0
-    for g in grads:
-        if g is not None:
-            total += g.detach().pow(2).sum()
-    return total.sqrt()
-
-
-def wasserstein1_cdf_loss(p: torch.Tensor, q: torch.Tensor, reduction: str = "mean") -> torch.Tensor:
-    """
-    p, q: [B, L] Wahrscheinlichkeiten (sum=1 pro Zeile), >=0
-    """
-    cdf_p = torch.cumsum(p, dim=-1)
-    cdf_q = torch.cumsum(q, dim=-1)
-    w1 = torch.sum(torch.abs(cdf_p - cdf_q), dim=-1)  # [B]
-
-    if reduction == "mean":
-        return w1.mean()
-    if reduction == "sum":
-        return w1.sum()
-    return w1  # 'none
 
 
 
@@ -139,8 +118,8 @@ def train_model_TimeSeries_paper(config):
     os.makedirs("results_train", exist_ok=True)
     os.makedirs("results_val", exist_ok=True)
     
-    train_dataloader, val_dataloader, seq_len, vocab_size_src, vocab_size_tgt = get_ds_timeSeries(config)
-    model = get_model_timeSeries(config, seq_len, vocab_size_src, vocab_size_tgt).to(device)
+    train_dataloader, val_dataloader, seq_len, vocab_size_src = get_ds_timeSeries(config)
+    model = get_model_timeSeries(config, seq_len, vocab_size_src).to(device)
 
     optimizer = torch.optim.Adam(model.parameters(), lr=config["lr"], eps=1e-9, weight_decay=1e-4)
 
@@ -182,162 +161,65 @@ def train_model_TimeSeries_paper(config):
         global_step = state['global_step']
         scheduler.load_state_dict(state['schedulaer_state_dict'])
 
-    #recalculating original numbers
-    i2v_dict = index_to_value_dict(config["vocab_size"])
-    i2v = torch.zeros(config["vocab_size"] + 1).to(device)
-    for k, v in i2v_dict.items():
-        print(f"key: {k}; value: {v}")
-        i2v[int(k)] = float(v)
 
     #tracking loss
     writer = SummaryWriter("results_train/my_experiment")
     counter = 0
-
-    #loss weighting
-    loss_w1_weight = config["loss_w1"]
-    loss_entropy_penalty_weight = config["loss_entropy_penalty"]
-    loss_curv_weight = config["loss_curv"]
-    
-    #loss function
-    # loss_fn = nn.CrossEntropyLoss(label_smoothing=config["label_smoothing"]).to(device)
-    # loss_grad = nn.MSELoss().to(device)
-    # soft_argmax = nn.SmoothL1Loss().to(device)
 
     for epoch in range(initial_epoch, num_epochs):
         torch.cuda.empty_cache()
         model.train()
         batch_iterator = tqdm(train_dataloader, desc=f"Processing epoch {epoch:02d}")
         for batch in batch_iterator:
-            encoder_input = batch["noisy_TimeSeries"].to(device)                                #(Batch,seq_len) --> index shape
-            encoder_input_removed = batch["interpolation_noisy_TimeSeries"].to(device)          #(Batch,seq_len) --> index shape
-            decoder_input = batch["groundTruth"].to(device)                                     #(Batch,seq_len) --> float shape
+            modelInputToken = batch["noisy_TimeSeries"].to(device)                                #(Batch,seq_len) --> index shape
+            modelInputInterpolationToken = batch["interpolation_noisy_TimeSeries"].to(device)          #(Batch,seq_len) --> index shape
+            groundtruth_normalized = batch["groundTruth"].to(device)                            #(Batch,seq_len) --> float shape
+            groundTruth_denormalized = batch["groundTruth_denormalized"].to(device)             #(Batch,seq_len) --> float shape
             div_term = batch["div_term"].to(device)                                             #(Batch) --> float shape
             min_value = batch["min_value"].to(device)                                           #(Batch) --> float shape
-            noise_std = batch["noise_std"]                                                    #(Batch) --> float shape
-            # time = torch.linspace(0, 1, steps=1000).unsqueeze(0).to(device)
+            noise_std = batch["noise_std"]
+            modelInputDenormalized = batch["denormalized_noisy_TimeSeries"].to(device)
+            mask = batch["mask"].to(device)                                                   #(Batch) --> float shape
+
 
 
             #apply model
             if(config["remove_parts"]):
                 #train model with interpolation purpose
-                encoder_output = model.encode(encoder_input_removed, None, None)  #(Batch, seq_len) --> (Batch, seq_len, d_model)
+                encoder_output = model.encode(modelInputInterpolationToken, None)  #(Batch, seq_len) --> (Batch, seq_len, d_model)
             else:
                 #train model without interpolation purpose
-                encoder_output = model.encode(encoder_input, None, None)          #(Batch, seq_len) --> (Batch, seq_len, d_model)
+                encoder_output = model.encode(modelInputToken, None)          #(Batch, seq_len) --> (Batch, seq_len, d_model)
 
-            proj_output = model.project(encoder_output)                     #(Batch, seq_len, d_model) --> (Batch, seq_len, vocab_size)
+            proj_output = model.project(encoder_output)                     #(Batch, seq_len, d_model) --> (Batch, seq_len, 1)
 
-            proj_output_copy = proj_output[0,:,:]       #use first batch entry to store results
-            _, indices = torch.max(proj_output_copy, 1) #calculate highest value with equivalent index in each row
-
-
-            #create copies to store training results
-            proj_output_copy = indices[:]                   #prediction:    index
-            decoder_input_copy = decoder_input[0,:]         #groundTruth:   normalized
-            noise_copy = encoder_input[0,:]                 #noise:         index
-            noise_removed_copy = encoder_input_removed[0,:] #noise removed: index
-            div_term_copy = div_term[0]                     #div_term:      float
-            min_value_copy = min_value[0]                   #min_value:     float
-            noise_std_copy = noise_std[0]                   #noise_std:     float
-
-
-            groundTruth = batch["groundTruth_indices"].to(device)  #(B,S) --> (B*S)
-            groundTruth = groundTruth.view(groundTruth.shape[0]*groundTruth.shape[1],1)
-            tokens = torch.ones_like(groundTruth).to(device) * torch.arange(config["vocab_size"] + 1, device=device).float().unsqueeze(0) #(B*S,V)
-            prediction = proj_output.view(-1, vocab_size_tgt)                   #(batch,seq_len, 1) --> (batch * seq_len, tgt_vocab_size)
-            prediction_prob = torch.softmax(prediction, dim=-1)    #(B*S, V)
-            prediction_prob_mean = (prediction_prob*tokens).sum(dim=-1)  #(B*S)
-            prediction_prob_std = torch.sqrt((prediction_prob*(tokens - prediction_prob_mean.unsqueeze(-1))**2).sum(dim=-1)).mean()
+            # Spline-Gewichte extrahieren (skaliert zwischen 0 und 1)
+            spline_weights = proj_output.squeeze(-1)  # (Batch, seq_len)
             
-
-            #calculate gauss ce loss
-            std_factor = 0.6
-            std = (prediction_prob_std * std_factor)
-            std = (max(10, std.item()))
-
-            #gaussian distribution around the groundtruth token
-            # x = torch.ones_like(groundTruth).to(device) * torch.arange(config["vocab_size"] + 1, device=device).float().unsqueeze(0)
-            groundTruth_extended = groundTruth * torch.ones(1, config["vocab_size"]+1, device=device).float()
-            groundTruth_prob =  1/(std*np.sqrt(2*np.pi)) * torch.exp(-0.5 * ((tokens - groundTruth_extended) / (std)) ** 2)
-            log_p = F.log_softmax(prediction, dim=-1)
-            loss_gauss_ce = -(groundTruth_prob * log_p).sum(dim=-1).mean()
-
-            #calculate soft argmax
-            # prediction_prob = torch.softmax(prediction, dim=-1) #(B,L,V)
-            # vocab_tokens = torch.arange(config["vocab_size"]+1).to(device) #(V)
-            # prediction_token = (prediction_prob*vocab_tokens).sum(dim=-1).view(-1) #(B*L)
-            # loss_soft_argmax = ((prediction_token - groundTruth.float())**2).mean()
-
-            #wasserstein loss #(B,L,V)
-            loss_w1 = wasserstein1_cdf_loss(prediction_prob, groundTruth_prob, reduction="mean")
+            # WICHTIG: Verwende die Gewichte direkt ohne scipy (damit Gradient durchfließt!)
+            # Die Spline-Interpolation erfolgt später bei der Auswertung, nicht beim Training
+            reconstructed_scaled = spline_weights  # (Batch, seq_len)
             
-
-
-            #calculate entropy - penalty
-            loss_entropy_penalty = - (prediction_prob * torch.log(prediction_prob + 1e-8)).sum(dim=-1).mean()
+            # Denormalisierung: y_original = y_scaled * div_term + min_value
+            reconstructed_denorm = reconstructed_scaled * div_term.unsqueeze(-1) + min_value.unsqueeze(-1)  # (Batch, seq_len)
             
+            # MSE Loss zur denormalisierten Ground Truth
+            loss = F.mse_loss(reconstructed_denorm, groundTruth_denormalized)
+            
+            # Kopien für Logging erstellen
+            groundtruth_normalized_copy = groundtruth_normalized[0,:]         # groundTruth: normalized
+            noise_copy = modelInputDenormalized[0,:]                 # noise: denormalized
+            div_term_copy = div_term[0]                     # div_term: float
+            min_value_copy = min_value[0]                   # min_value: float
+            noise_std_copy = noise_std[0]                   # noise_std: float
+            mask_copy = mask[0]                             # mask: float
+            reconstructed_copy = reconstructed_denorm[0,:]  # prediction: denormalized float
 
-            #calculate curvature loss (2. difference)
-            pred_norm = (prediction_prob * i2v.view(1,1,-1)).sum(dim=-1)   # (B,S)
-            d2 = pred_norm[:,2:] - 2*pred_norm[:,1:-1] + pred_norm[:,:-2]
-            loss_curv = torch.sqrt((d2**2 + (1e-3)**2)).mean()
-
-            # eps = 1e-8
-            # #total loss
-            # start_epochs = 20
-            # if(epoch < start_epochs):
-            #     loss = loss_gauss_ce + loss_w1_weight * grad_gauss_ce / (grad_w1 + eps) * loss_w1
-            # else:
-            #     loss = loss_gauss_ce + loss_w1_weight * grad_gauss_ce / (grad_w1 + eps) * loss_w1 + loss_entropy_penalty_weight * grad_gauss_ce / (grad_entropy_penalty + eps) * loss_entropy_penalty
-
-            #     if counter < (train_count // batch_size) * (80):
-            #         loss_w1_weight += (1-config["loss_w1"]) / ((train_count // batch_size) * (80))
-            #         loss_entropy_penalty_weight += (1-config["loss_entropy_penalty"]) / ((train_count // batch_size) * (80))
-
-            #total loss
-            start_epochs = 15
-            middle_epoch = 30
-            if(epoch < start_epochs):
-                loss = loss_gauss_ce + loss_w1_weight * loss_w1
-            elif(epoch < middle_epoch):
-                loss = loss_gauss_ce + loss_w1_weight * loss_w1 + loss_entropy_penalty_weight * loss_entropy_penalty
-            else:
-                loss = loss_gauss_ce + loss_w1_weight * loss_w1 + loss_entropy_penalty_weight * loss_entropy_penalty + loss_curv_weight * loss_curv
-
-                # if counter < (train_count // batch_size) * (80):
-                #     loss_w1_weight += (1-config["loss_w1"]) / ((train_count // batch_size) * (80))
-                #     loss_entropy_penalty_weight += (1-config["loss_entropy_penalty"]) / ((train_count // batch_size) * (80))
-
-
-            #log the loss values
-            writer.add_scalar('loss/total_loss', loss.item(), counter)
-            writer.add_scalar('loss/gauss_ce_loss', loss_gauss_ce.item(), counter)
-            writer.add_scalar('loss/w1', loss_w1.item(), counter)
-            writer.add_scalar('loss/loss_entropy_penalty', loss_entropy_penalty.item(), counter)
-
-            if counter % 1000 == 0:
-                #calculate gradient norms
-                grad_gauss_ce = grad_norm(loss_gauss_ce, model)
-                grad_w1 = grad_norm(loss_w1, model)
-                grad_entropy_penalty = grad_norm(loss_entropy_penalty, model)
-                grad_loss = grad_norm(loss, model)
-                #log gradient norms
-                writer.add_scalar('grad_norm/gauss_ce', grad_gauss_ce.item(), counter)
-                writer.add_scalar('grad_norm/w1', grad_w1.item(), counter)
-                writer.add_scalar('grad_norm/entropy_penalty', grad_entropy_penalty.item(), counter)
-                writer.flush()
+            # Log the loss values
+            writer.add_scalar('loss/mse_loss', loss.item(), counter)
 
             batch_iterator.set_postfix({
-            "loss": f"{loss.item():6.2f}",
-            "gauss_ce": f"{loss_gauss_ce.item():6.2f}",
-            "w1": f"{loss_w1.item():6.2f}",
-            "entropy_pen": f"{loss_entropy_penalty.item():6.2f}",
-            "loss_curv": f"{loss_curv.item():6.2f}",
-            "target_std": f"{std:6.2f}",
-            "grad_loss": f"{grad_loss.item():6.2f}",
-            "gradd_gauss_ce": f"{grad_gauss_ce.item():6.2f}",
-            "grad_w1": f"{grad_w1.item():6.2f}"
-            # "grad_entropy_pen": f"{grad_entropy_penalty.item():6.2f}"
+                "loss": f"{loss.item():6.3f}"
             })
 
             #backpropagate the loss
@@ -357,13 +239,13 @@ def train_model_TimeSeries_paper(config):
         if epoch % 20 == 0:
             #store training results
             df = pd.DataFrame()
-            df.loc[:,f"noise"] = (noise_copy).detach().cpu().numpy()                                                #index form
-            df.loc[:,f"noise_removed"] = (noise_removed_copy).detach().cpu().numpy()                                #index form
-            df.loc[:,f"groundTruth"] = ((decoder_input_copy*div_term_copy)+min_value_copy).detach().cpu().numpy()   #float form
-            df.loc[:,f"prediction"] = (proj_output_copy).detach().cpu().numpy()                                     #index form
+            df.loc[:,f"noise"] = (noise_copy).detach().cpu().numpy()                                                #denormalized
+            df.loc[:,f"groundTruth"] = ((groundtruth_normalized_copy*div_term_copy)+min_value_copy).detach().cpu().numpy()   #denormalized
+            df.loc[:,f"prediction"] = (reconstructed_copy).detach().cpu().numpy()                                   #denormalized
             df.loc[0,f"min_value"] = (min_value_copy).detach().cpu().numpy()                                        #float form
             df.loc[0,f"div_term"] = (div_term_copy).detach().cpu().numpy()                                          #float form
             df.loc[0,f"noise_std"] = (noise_std_copy).detach().cpu().numpy()                                        #float form
+            df.loc[:,f"mask"] = (mask_copy).detach().cpu().numpy()                                                  #float form
             df.to_csv(f"results_train/train_epoch_{epoch}.csv", index=False)
 
             # Run validation at the end of every epoch

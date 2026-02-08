@@ -24,9 +24,9 @@ class TimeSeriesDataset_Interpolation_roundedInput(Dataset):
         y_start = np.random.uniform(self.config["y_lim"][0]+1,self.config["y_lim"][1]-1)
         
         #calculate randomInt to select different time series generating functions
-        # timeSeries = [0,1,2,3,4,5,6,7]
-        # randomInt = choice(timeSeries)
-        randomInt = 5
+        timeSeries = [0,1,2,3,4,5]
+        randomInt = choice(timeSeries)
+        # randomInt = 5
         #0: low order
         #1: low order
         #2: low order
@@ -73,7 +73,10 @@ class TimeSeriesDataset_Interpolation_roundedInput(Dataset):
             "min_value": min_value,
             "noisy_TimeSeries" : encoder_input,
             "interpolation_noisy_TimeSeries": encoder_input_removed,
+            "denormalized_noisy_TimeSeries": torch.tensor(y_noise_spline),
+            "mask": torch.tensor(mask),
             "groundTruth": decoder_input,
+            "groundTruth_denormalized": torch.tensor(y_spline),
             "noise_std": noise_std,
             "groundTruth_indices": decoder_input_copy_rounded
         }
